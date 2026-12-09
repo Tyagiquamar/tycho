@@ -7,7 +7,8 @@ use tycho_common::{models::Chain, storage::StorageError};
 use crate::postgres::{ChainEnumCache, FromConnection, ProtocolSystemEnumCache};
 
 /// Inner gateway on the `tycho` instance tables. It runs the SQL for the public gateways and reads
-/// each protocol's active instance.
+/// each protocol's active instance. `CachedGateway` and the database writer share it through one
+/// `Arc`.
 ///
 /// A read runs several statements and starts no transaction. Run each read in one
 /// [`snapshot_transaction`](crate::postgres::snapshot::snapshot_transaction), so a block that
