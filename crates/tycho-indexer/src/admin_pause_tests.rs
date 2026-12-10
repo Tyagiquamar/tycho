@@ -9,7 +9,7 @@ use std::{
 };
 
 use actix_web::dev::ServerHandle;
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -47,10 +47,11 @@ const CHAIN: Chain = Chain::Ethereum;
 const SYSTEM: &str = "test_protocol";
 const EXTRACTOR: &str = "test_extractor";
 /// The indexed component the test pauses and unpauses.
-const POOL: &str = "pool_p";
-const POOL_TVL: f64 = 1234.5;
+const COMPONENT: &str = "component_p";
+const COMPONENT_TVL: f64 = 1234.5;
 const API_KEY: &str = "secret";
-/// Large enough that no block of the test reaches the database.
+/// Large enough that no block of the test reaches the database, so the restarted extractor has
+/// no stored cursor and `Process::stop` can abort the database writer.
 const COMMIT_BATCH_SIZE: usize = 100;
 /// How long a pause change may take to reach the registry or the `protocol_components` endpoint.
 const PROPAGATION_DEADLINE: Duration = Duration::from_secs(10);
@@ -71,8 +72,9 @@ struct Process {
 }
 
 impl Process {
-    /// Builds the gateways, loads the pause registry and starts the refresher, the extractor and
-    /// the server with its admin endpoints, as the indexing command does.
+    /// Builds the gateways and the extractor, loads the pause registry, and starts the refresher
+    /// and the server with its admin endpoints. The test drives the extractor directly, as the
+    /// only writer.
     async fn start() -> Self {
         let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
         let (cached_gw, rpc_gw, writer) = GatewayBuilder::new(&db_url)
@@ -81,10 +83,6 @@ impl Process {
             .build_with_rpc_gateway()
             .await
             .expect("gateways build");
-        cached_gw
-            .increment_writer_epoch()
-            .await
-            .expect("the epoch increment succeeds");
 
         let registry = PauseRegistry::load(&rpc_gw, &CHAIN, HashSet::from([SYSTEM.to_owned()]))
             .await
@@ -190,17 +188,20 @@ impl Process {
             .expect("the refresher is running");
     }
 
-    async fn admin(&self, path: &str, body: serde_json::Value) -> serde_json::Value {
-        post(self.port, path, &body, Some(API_KEY)).await
+    async fn admin<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> T {
+        post(self.port, path, body, Some(API_KEY)).await
     }
 
-    /// The `paused_component_ids` of a `protocol_components` request for `POOL`.
+    /// The `paused_component_ids` of a `protocol_components` request for `COMPONENT`.
     async fn paused_component_ids(&self) -> Vec<String> {
-        let body = json!({ "protocol_system": SYSTEM, "component_ids": [POOL] });
+        let body = dto::ProtocolComponentsRequestBody::id_filtered(
+            SYSTEM,
+            vec![COMPONENT.to_owned()],
+            CHAIN.into(),
+        );
         let response: dto::ProtocolComponentRequestResponse =
-            serde_json::from_value(post(self.port, "/v1/protocol_components", &body, None).await)
-                .expect("protocol_components response");
-        assert_eq!(response.protocol_components.len(), 1, "{POOL} is indexed");
+            post(self.port, "/v1/protocol_components", &body, None).await;
+        assert_eq!(response.protocol_components.len(), 1, "{COMPONENT} is indexed");
         response.paused_component_ids
     }
 
@@ -208,14 +209,22 @@ impl Process {
     /// cached responses on a pause change in its own task, so a change shows up there shortly
     /// after the registry has it.
     async fn wait_for_paused_component_ids(&self, expected: &[&str]) {
+        let mut last_seen = Vec::new();
         let poll = async {
-            while self.paused_component_ids().await != expected {
+            loop {
+                last_seen = self.paused_component_ids().await;
+                if last_seen == expected {
+                    return;
+                }
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
         };
-        timeout(PROPAGATION_DEADLINE, poll)
+        if timeout(PROPAGATION_DEADLINE, poll)
             .await
-            .unwrap_or_else(|_| panic!("protocol_components never flagged {expected:?}"));
+            .is_err()
+        {
+            panic!("protocol_components flags {last_seen:?}, never {expected:?}");
+        }
     }
 }
 
@@ -227,14 +236,14 @@ fn free_port() -> u16 {
 }
 
 /// Sends `body` as a JSON `POST` to `path` on the local server at `port`, with `api_key` if
-/// given, and returns the JSON response body. Panics on a status other than 200.
-async fn post(
+/// given, and decodes the response body. Panics on a status other than 200.
+async fn post<T: DeserializeOwned>(
     port: u16,
     path: &str,
-    body: &serde_json::Value,
+    body: &impl Serialize,
     api_key: Option<&str>,
-) -> serde_json::Value {
-    let body = body.to_string();
+) -> T {
+    let body = serde_json::to_string(body).expect("request body serializes");
     let auth = api_key
         .map(|key| format!("Authorization: {key}\r\n"))
         .unwrap_or_default();
@@ -259,15 +268,11 @@ async fn post(
         .split_once("\r\n\r\n")
         .expect("response has a head and a body");
     assert!(head.starts_with("HTTP/1.1 200"), "POST {path} failed: {response}");
-    parse(body)
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("POST {path} returned {body}: {e}"))
 }
 
-fn parse<T: DeserializeOwned>(body: &str) -> T {
-    serde_json::from_str(body).unwrap_or_else(|e| panic!("unexpected body {body}: {e}"))
-}
-
-/// Indexes `POOL` under `SYSTEM` with a stored TVL of `POOL_TVL`.
-async fn insert_pool(
+/// Inserts `COMPONENT` of `SYSTEM` with the rows it needs, and stores its TVL as `COMPONENT_TVL`.
+async fn insert_component(
     pool: &diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>,
 ) {
     let mut conn = pool
@@ -308,7 +313,7 @@ async fn insert_pool(
     }
     db_fixtures::insert_protocol_component(
         &mut conn,
-        POOL,
+        COMPONENT,
         chain_id,
         system_id,
         type_id,
@@ -324,53 +329,51 @@ async fn insert_pool(
         .build_direct_gw()
         .await
         .expect("gateway builds")
-        .upsert_component_tvl(&CHAIN, &HashMap::from([(POOL.to_owned(), POOL_TVL)]))
+        .upsert_component_tvl(&CHAIN, &HashMap::from([(COMPONENT.to_owned(), COMPONENT_TVL)]))
         .await
         .expect("TVL stores");
-}
-
-fn ids(ids: &[&str]) -> HashSet<String> {
-    ids.iter()
-        .map(|id| (*id).to_owned())
-        .collect()
 }
 
 #[tokio::test]
 async fn test_serial_db_admin_pause() {
     run_against_db(|pool| async move {
-        insert_pool(&pool).await;
+        insert_component(&pool).await;
         let mut process = Process::start().await;
         process.block(1).await;
+        assert!(process
+            .paused_component_ids()
+            .await
+            .is_empty());
 
-        let paused: dto::PauseComponentsRequestResponse = serde_json::from_value(
-            process
-                .admin(
-                    "/v1/admin/pause",
-                    json!({ "protocol_system": SYSTEM, "component_ids": [POOL] }),
-                )
-                .await,
-        )
-        .expect("pause response");
-        assert_eq!(paused.paused, vec![POOL.to_owned()]);
-        assert!(paused.not_indexed.is_empty());
+        let pause_request = json!({ "protocol_system": SYSTEM, "component_ids": [COMPONENT] });
+        let paused: dto::PauseComponentsRequestResponse = process
+            .admin("/v1/admin/pause", &pause_request)
+            .await;
+        assert_eq!(
+            paused,
+            dto::PauseComponentsRequestResponse {
+                paused: vec![COMPONENT.to_owned()],
+                already_paused: vec![],
+                not_indexed: vec![],
+            }
+        );
         process.wait_for_pause_change().await;
 
         let pause_block = process.block(2).await;
-        assert_eq!(pause_block.paused_components, ids(&[POOL]));
+        assert_eq!(pause_block.paused_components, HashSet::from([COMPONENT.to_owned()]));
         assert!(pause_block
             .unpaused_components
             .is_empty());
         process
-            .wait_for_paused_component_ids(&[POOL])
+            .wait_for_paused_component_ids(&[COMPONENT])
             .await;
 
         let revert = process.revert_to(1).await;
         assert!(revert.unpaused_components.is_empty());
-        assert_eq!(process.paused_component_ids().await, vec![POOL.to_owned()]);
 
         process.stop().await;
         let mut process = Process::start().await;
-        assert_eq!(process.paused_component_ids().await, vec![POOL.to_owned()]);
+        assert_eq!(process.paused_component_ids().await, vec![COMPONENT.to_owned()]);
         let after_restart = process.block(2).await;
         assert!(after_restart
             .paused_components
@@ -379,24 +382,29 @@ async fn test_serial_db_admin_pause() {
             .unpaused_components
             .is_empty());
 
-        let unpaused: dto::UnpauseComponentsRequestResponse = serde_json::from_value(
-            process
-                .admin(
-                    "/v1/admin/unpause",
-                    json!({ "protocol_system": SYSTEM, "component_ids": [POOL] }),
-                )
-                .await,
-        )
-        .expect("unpause response");
-        assert_eq!(unpaused.unpaused, vec![POOL.to_owned()]);
+        let unpaused: dto::UnpauseComponentsRequestResponse = process
+            .admin("/v1/admin/unpause", &pause_request)
+            .await;
+        assert_eq!(
+            unpaused,
+            dto::UnpauseComponentsRequestResponse {
+                unpaused: vec![COMPONENT.to_owned()],
+                already_unpaused: vec![],
+            }
+        );
         process.wait_for_pause_change().await;
 
         let unpause_block = process.block(3).await;
-        assert_eq!(unpause_block.unpaused_components, ids(&[POOL]));
+        assert_eq!(unpause_block.unpaused_components, HashSet::from([COMPONENT.to_owned()]));
         assert!(unpause_block
             .paused_components
             .is_empty());
-        assert_eq!(unpause_block.component_tvl.get(POOL), Some(&POOL_TVL));
+        assert_eq!(
+            unpause_block
+                .component_tvl
+                .get(COMPONENT),
+            Some(&COMPONENT_TVL)
+        );
         process
             .wait_for_paused_component_ids(&[])
             .await;
