@@ -9,7 +9,6 @@ use std::{
 };
 
 use actix_web::dev::ServerHandle;
-use mockall::mock;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::{
@@ -21,9 +20,9 @@ use tokio::{
 };
 use tycho_common::{
     dto,
-    models::{blockchain::BlockTag, token::Token, Chain, FinancialType, ImplementationType},
+    models::{Chain, FinancialType, ImplementationType},
     storage::ProtocolGateway,
-    traits::{TokenOwnerFinding, TokenPreProcessor},
+    traits::MockTokenPreProcessor,
     Bytes,
 };
 use tycho_ethereum::rpc::EthereumRpcClient;
@@ -56,20 +55,6 @@ const COMMIT_BATCH_SIZE: usize = 100;
 /// How long a pause change may take to reach the registry or the `protocol_components` endpoint.
 const PROPAGATION_DEADLINE: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-mock! {
-    TokenPreProcessor {}
-
-    #[async_trait::async_trait]
-    impl TokenPreProcessor for TokenPreProcessor {
-        async fn get_tokens(
-            &self,
-            addresses: Vec<Bytes>,
-            token_finder: Arc<dyn TokenOwnerFinding>,
-            block: BlockTag,
-        ) -> Vec<Token>;
-    }
-}
 
 type TestExtractor =
     ProtocolExtractor<ExtractorPgGateway, MockTokenPreProcessor, MockExtractorExtension>;
