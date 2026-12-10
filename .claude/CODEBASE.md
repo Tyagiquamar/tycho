@@ -170,11 +170,11 @@ takes over without a restart when it gets the lock. Every write transaction chec
 
 ### Admin pauses
 
-An operator can pause components, such as a pool that quotes wrong, so that clients stop
-tracking them. Indexing processes serve `POST /admin/pause`, `POST /admin/unpause` and
-`GET /admin/paused` behind the API key. These endpoints write only the `component_pause` table.
-Every process keeps a `PauseRegistry` (`tycho-indexer/src/extractor/pause.rs`), loads it at
-startup and re-reads the table every second, so a pause reaches every process, whichever one
+An operator can pause components, such as a pool that quotes wrong, so that clients stop tracking
+them. Indexing processes serve `POST /v1/admin/pause`, `POST /v1/admin/unpause` and
+`GET /v1/admin/paused` behind the API key. These endpoints write only the `component_pause` table.
+Every process keeps a `PauseRegistry` (`tycho-indexer/src/extractor/pause.rs`), loads it at startup
+and re-reads the table every `REFRESH_INTERVAL`, so a pause reaches every process, whichever one
 took the request. Each extractor adds the pause and unpause events of its protocol system to its
 next message (`paused_components`, `unpaused_components`), and gives each unpaused component its
 stored TVL. `/protocol_components` lists the paused ids in `paused_component_ids`. Pauses are not
